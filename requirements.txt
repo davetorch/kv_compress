@@ -1,0 +1,12 @@
+# Core
+torch>=2.0.0
+transformers>=4.36.0     # 4.36+ required for Cache API (Llama 3 support)
+accelerate>=0.26.0       # required for device_map in from_pretrained
+datasets>=2.14.0         # HuggingFace datasets (used by download_data.py)
+
+# KV cache compression
+kvpress>=0.5.4
+
+# Evaluation metrics
+sacrebleu>=2.0.0
+rouge-score>=0.1.2
