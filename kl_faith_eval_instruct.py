@@ -8,7 +8,7 @@ Creates press instances dynamically per example:
 so the retained count is exactly `budget` tokens regardless of input length.
 
 Supported methods: snapkv, snapkv_rot, pyramidkv, pyramidkv_rot,
-                   streaming, streaming_rot, naive, full, random_eviction
+                   streaming, streaming_rot, naive, full
 
 Usage:
     python kl_faith_eval_instruct.py \\
@@ -55,8 +55,6 @@ from kl_faith_eval import (
 )
 from kl_faith_eval_ystar import (
     PyramidKVRerotationPress,
-    _RadarPreRopePress, _RadarPostRopePress,
-    _RandomEvictionPress,
     generate_ystar, get_comp_log_probs, kl_divergence,
     tv_distance, wtv_components,
     load_ystar_cache, save_ystar_cache,
@@ -72,9 +70,7 @@ _INSTRUCT_METHOD_TYPES = frozenset({
     "snapkv", "snapkv_rot",
     "pyramidkv", "pyramidkv_rot",
     "streaming", "streaming_rot",
-    "radar_pre", "radar_post",
     "naive", "full",
-    "random_eviction",
 })
 
 def make_press(method: str, budget: int, T: int, window_size: int = 32):
@@ -99,12 +95,6 @@ def make_press(method: str, budget: int, T: int, window_size: int = 32):
         return _StreamingLLMPress(compression_ratio=cr, n_sink=4)
     elif method == "streaming_rot":
         return _KeyRerotationPress(press=_StreamingLLMPress(compression_ratio=cr, n_sink=4))
-    elif method == "radar_pre":
-        return _RadarPreRopePress(compression_ratio=cr, window_size=window_size)
-    elif method == "radar_post":
-        return _RadarPostRopePress(compression_ratio=cr, window_size=window_size)
-    elif method == "random_eviction":
-        return _RandomEvictionPress(compression_ratio=cr)
     else:
         raise ValueError(f"Unknown method: {method}")
 

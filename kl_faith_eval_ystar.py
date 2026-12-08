@@ -52,108 +52,7 @@ try:
     from kvpress import StreamingLLMPress as _StreamingLLMPress
     from kvpress import KeyRerotationPress as _KeyRerotationPress
     from kvpress.presses.scorer_press import ScorerPress as _ScorerPress
-    from kvpress.utils import get_prerope_query_states as _get_prerope_query_states
     from transformers.models.llama.modeling_llama import rotate_half as _rotate_half
-    import torch.nn as _nn
-
-    @_dataclass
-    class RadarPreRopePress(_ScorerPress):
-        """Post-hoc KV eviction scored by pre-RoPE max-dot (position-invariant RADAR).
-
-        Scores each key position by the maximum unnormalized dot product with the
-        last `window_size` pre-RoPE queries.  Removing RoPE from both Q and K makes
-        scoring position-independent: importance reflects semantic content, not where
-        the token sits in the sequence.  Use with KeyRerotationPress for full fix.
-        """
-        compression_ratio: float = 0.0
-        window_size: int = 128
-
-        def score(self, module: _nn.Module, hidden_states: torch.Tensor,
-                  keys: torch.Tensor, values: torch.Tensor,
-                  attentions: torch.Tensor, kwargs) -> torch.Tensor:
-            bsz, num_kv_heads, k_len, head_dim = keys.shape
-            num_heads = module.config.num_attention_heads
-            groups = num_heads // num_kv_heads
-
-            # Pre-RoPE queries for last window positions only (avoids full q_proj)
-            window = min(self.window_size, hidden_states.shape[1])
-            q_win = _get_prerope_query_states(
-                module, hidden_states[:, -window:, :]).float()  # (bsz, num_heads, window, head_dim)
-
-            # Un-rotate keys to pre-RoPE: k_pre = k_post*cos - rotate_half(k_post)*sin
-            cos, sin = kwargs["position_embeddings"]
-            cos_k = cos.unsqueeze(1).float()  # (bsz, 1, k_len, head_dim)
-            sin_k = sin.unsqueeze(1).float()
-            k_pre = keys.float() * cos_k - _rotate_half(keys.float()) * sin_k
-            k_pre = k_pre.repeat_interleave(groups, dim=1)  # (bsz, num_heads, k_len, head_dim)
-
-            # Max dot product over query window → (bsz, num_heads, k_len)
-            dots = torch.matmul(q_win, k_pre.transpose(2, 3)) / math.sqrt(head_dim)
-            scores = dots.max(dim=2).values
-
-            # Per-head [0,1] normalization
-            s_min = scores.min(dim=-1, keepdim=True).values
-            s_max = scores.max(dim=-1, keepdim=True).values
-            scores = (scores - s_min) / (s_max - s_min + 1e-9)
-
-            # Always keep observation window (match SnapKV convention)
-            if window < k_len:
-                scores[..., -window:] = scores.max()
-
-            # Average over groups → (bsz, num_kv_heads, k_len)
-            return scores.view(bsz, num_kv_heads, groups, k_len).mean(dim=2).to(keys.dtype)
-
-    @_dataclass
-    class RadarPostRopePress(_ScorerPress):
-        """Post-hoc KV eviction scored by post-RoPE max-dot (position-aware RADAR).
-
-        Same as RadarPreRopePress but uses post-RoPE Q and K, so scores are
-        position-sensitive (tokens far from the query window are penalised by
-        the rotational mismatch — the same bias that drove the original RADAR
-        pre-rope design).  Useful ablation: pre vs. post when combined with
-        rerotation, which corrects positions after eviction regardless of how
-        selection was done.
-        """
-        compression_ratio: float = 0.0
-        window_size: int = 128
-
-        def score(self, module: _nn.Module, hidden_states: torch.Tensor,
-                  keys: torch.Tensor, values: torch.Tensor,
-                  attentions: torch.Tensor, kwargs) -> torch.Tensor:
-            bsz, num_kv_heads, k_len, head_dim = keys.shape
-            num_heads = module.config.num_attention_heads
-            groups = num_heads // num_kv_heads
-
-            # Post-RoPE queries for last window positions
-            window = min(self.window_size, hidden_states.shape[1])
-            q_pre = _get_prerope_query_states(
-                module, hidden_states[:, -window:, :]).float()  # (bsz, num_heads, window, head_dim)
-            cos, sin = kwargs["position_embeddings"]
-            cos_q = cos[:, -window:].unsqueeze(1).float()  # (bsz, 1, window, head_dim)
-            sin_q = sin[:, -window:].unsqueeze(1).float()
-            q_win = q_pre * cos_q + _rotate_half(q_pre) * sin_q
-
-            # Post-RoPE keys (from argument) expanded over groups
-            k_post = keys.float().repeat_interleave(groups, dim=1)  # (bsz, num_heads, k_len, head_dim)
-
-            # Max dot product over query window → (bsz, num_heads, k_len)
-            dots = torch.matmul(q_win, k_post.transpose(2, 3)) / math.sqrt(head_dim)
-            scores = dots.max(dim=2).values
-
-            # Per-head [0,1] normalization
-            s_min = scores.min(dim=-1, keepdim=True).values
-            s_max = scores.max(dim=-1, keepdim=True).values
-            scores = (scores - s_min) / (s_max - s_min + 1e-9)
-
-            # Always keep observation window (match SnapKV convention)
-            if window < k_len:
-                scores[..., -window:] = scores.max()
-
-            # Average over groups → (bsz, num_kv_heads, k_len)
-            return scores.view(bsz, num_kv_heads, groups, k_len).mean(dim=2).to(keys.dtype)
-
-    _RadarPreRopePress = RadarPreRopePress
-    _RadarPostRopePress = RadarPostRopePress
 
     @_dataclass
     class PyramidKVRerotationPress(_PyramidKVPress):
@@ -248,48 +147,14 @@ try:
             return scores
 
     _RandomEvictionPress = RandomEvictionPress
-
-    @_dataclass
-    class GaussianBellPress(_ScorerPress):
-        """Post-prefill eviction with Gaussian-position-weighted stochastic selection.
-
-        Same structure as SnapKV (full prefill, post-hoc eviction, protected sinks
-        and recency window), but selects middle tokens by sampling without replacement
-        weighted by a Gaussian over normalized position. Uses the Gumbel-top-k trick
-        so the aggregate histogram is bell-shaped rather than a rectangle.
-
-        Parameters mu and sigma are fractions of sequence length.
-        """
-        compression_ratio: float = 0.0
-        window_size: int = 64
-        mu: float = 0.55
-        sigma: float = 0.15
-
-        def score(self, module, hidden_states, keys, values, attentions, kwargs):
-            bsz, n_kv_heads, T, _ = keys.shape
-            pos = torch.arange(T, device=keys.device).float() / T
-            # Log of Gaussian (unnormalized) — Gumbel noise makes sampling stochastic
-            log_p = -0.5 * ((pos - self.mu) / self.sigma) ** 2
-            gumbel = -torch.log(-torch.log(torch.rand(T, device=keys.device).clamp(1e-10, 1 - 1e-10)))
-            scores = (log_p + gumbel).unsqueeze(0).unsqueeze(0).expand(bsz, n_kv_heads, T)
-            scores = scores.clone()
-            # Protect sinks and recency window exactly as RandomEvictionPress does
-            scores[:, :, :4] = 1e9
-            scores[:, :, -self.window_size:] = 1e9
-            return scores
-
-    _GaussianBellPress = GaussianBellPress
     _KVPRESS_AVAILABLE = True
 except ImportError:
     _PyramidKVPress = None
     _SnapKVPress = None
     _StreamingLLMPress = None
     _KeyRerotationPress = None
-    _RadarPreRopePress = None
-    _RadarPostRopePress = None
     _PyramidKVRerotationPress = None
     _RandomEvictionPress = None
-    _GaussianBellPress = None
     _KVPRESS_AVAILABLE = False
 
 from llama_pruned import (
@@ -312,13 +177,7 @@ from kl_faith_eval import (
     TASK_MAX_SEQ_COMP,
     TASK_MAX_SEQ_FULL,
     METHOD_CONFIGS,
-    CHUNK_CONFIGS,
-    patch_model,
-    unpatch_model,
     naive_truncate,
-    streaming_truncate,
-    chunk_truncate,
-    sent_truncate,
     load_ckpt,
     save_ckpt,
     fmt_duration,
@@ -522,38 +381,10 @@ def scored_select_ids(
 # ---------------------------------------------------------------------------
 
 # Maps select method name → (score_mode, fraction, n_score_layers, pyramid_weighted)
+# snapkv_select: SnapKV attention-score selection reconstructed as a gapless prompt.
+# Used as "recompute-over-gaps" diagnostic in §6.2 (tab:t1).
 _SELECT_METHODS = {}
-for _name, _mode in [("snapkv_select", "snapkv"), ("radar_select", "kq_post_rope")]:
-    _SELECT_METHODS[_name] = (_mode, 0.65, None, False)
-    for _frac in (0.50, 0.40, 0.35):
-        _fpct = int(_frac * 100)
-        _SELECT_METHODS[f"{_name}_f{_fpct}"] = (_mode, _frac, None, False)
-    for _nl in (1, 4, 8):
-        _SELECT_METHODS[f"{_name}_l{_nl}"] = (_mode, 0.65, _nl, False)
-
-# pyramidkv_select: SnapKV attention scoring weighted by PyramidKV's layer budgets,
-# then reconstructed as a gapless prompt. Separates token selection from KV patching.
-_SELECT_METHODS["pyramidkv_select"] = ("snapkv", 0.65, None, True)
-for _frac in (0.50, 0.40, 0.35):
-    _SELECT_METHODS[f"pyramidkv_select_f{int(_frac*100)}"] = ("snapkv", _frac, None, True)
-
-
-# ---------------------------------------------------------------------------
-# Vocabulary-salience selection (static lookup table, zero inference overhead)
-# ---------------------------------------------------------------------------
-
-# Maps salience method name → (stat, fraction, unseen_policy)
-# stat:          which aggregation to use from the calibration table
-# unseen_policy: "keep"  → unseen tokens always selected (score = +inf)
-#                "global"→ unseen tokens get the saved global mean score
-_SALIENCE_METHODS: dict = {}
-for _stat in ("mean", "max", "median"):
-    _SALIENCE_METHODS[f"salience_{_stat}"]       = (_stat, 0.65, "keep")
-    _SALIENCE_METHODS[f"salience_{_stat}_drop"]  = (_stat, 0.65, "global")
-    for _frac in (0.50, 0.40, 0.35):
-        _SALIENCE_METHODS[f"salience_{_stat}_f{int(_frac*100)}"] = (_stat, _frac, "keep")
-
-_salience_cache: Optional[dict] = None   # loaded once per process
+_SELECT_METHODS["snapkv_select"] = ("snapkv", 0.65, None, False)
 
 # ---------------------------------------------------------------------------
 # KVPress-based methods (uses kvpress context manager; no llama_pruned patching)
@@ -561,220 +392,32 @@ _salience_cache: Optional[dict] = None   # loaded once per process
 
 _KVPRESS_METHODS: dict = {}
 if _KVPRESS_AVAILABLE:
-    _KVPRESS_METHODS["pyramidkv"] = _PyramidKVPress(
-        compression_ratio=0.35,   # keep 65% — matches r=0.65
-        window_size=128,
-        beta=20,
-    )
-    _KVPRESS_METHODS["pyramidkv_f50"] = _PyramidKVPress(
-        compression_ratio=0.50,   # keep 50%
-        window_size=128,
-        beta=20,
-    )
-    _KVPRESS_METHODS["pyramidkv_f40"] = _PyramidKVPress(
-        compression_ratio=0.60,   # keep 40%
-        window_size=128,
-        beta=20,
-    )
-    _KVPRESS_METHODS["pyramidkv_f35"] = _PyramidKVPress(
-        compression_ratio=0.65,   # keep 35%
-        window_size=128,
-        beta=20,
-    )
-    # "short" variants: identical compression config, but gt_eval_compression.py
-    # caps their input at max_seq_comp (~4096) instead of max_seq_full (~7168).
-    # This isolates the effect of long-context prefill from compression quality.
-    _KVPRESS_METHODS["pyramidkv_short"] = _PyramidKVPress(
-        compression_ratio=0.35,   # keep 65% — same as pyramidkv
-        window_size=128,
-        beta=20,
-    )
-    # No-window variant: identical compression but window_size=0 removes the
-    # unconditional tail-retention guarantee.  Tests whether always_keep_last
-    # drives first-token accuracy on tail-anchored tasks (TREC, LCC).
-    _KVPRESS_METHODS["pyramidkv_no_window"] = _PyramidKVPress(
-        compression_ratio=0.35,   # keep 65%
-        window_size=1,            # minimum valid; effectively removes tail retention
-        beta=20,
-    )
-    # "clean_first" variant: same compression config, but gt_eval_compression.py
-    # prefills only full_ids[:, :-1] and then decodes last_tok against the
-    # compressed KV cache.  T1 therefore attends to compressed context (same
-    # as T2+), eliminating the full-prefill first-token advantage.
-    _KVPRESS_METHODS["pyramidkv_clean_first"] = _PyramidKVPress(
-        compression_ratio=0.35,   # keep 65% — same as pyramidkv
-        window_size=128,
-        beta=20,
-    )
-    _KVPRESS_METHODS["pyramidkv_f50_clean_first"] = _PyramidKVPress(
-        compression_ratio=0.50,   # keep 50% — same as pyramidkv_f50
-        window_size=128,
-        beta=20,
-    )
-    _KVPRESS_METHODS["pyramidkv_f40_clean_first"] = _PyramidKVPress(
-        compression_ratio=0.60,   # keep 40% — same as pyramidkv_f40
-        window_size=128,
-        beta=20,
-    )
-    _KVPRESS_METHODS["pyramidkv_f35_clean_first"] = _PyramidKVPress(
-        compression_ratio=0.65,   # keep 35% — same as pyramidkv_f35
-        window_size=128,
-        beta=20,
-    )
+    _KVPRESS_METHODS["pyramidkv"]     = _PyramidKVPress(compression_ratio=0.35, window_size=128, beta=20)
+    _KVPRESS_METHODS["pyramidkv_f50"] = _PyramidKVPress(compression_ratio=0.50, window_size=128, beta=20)
+    _KVPRESS_METHODS["pyramidkv_f35"] = _PyramidKVPress(compression_ratio=0.65, window_size=128, beta=20)
 
-    # SnapKV via kvpress's standard post-hoc forward_hook: prunes the *stored*
-    # cache after each layer's full, unrestricted prefill attention has already
-    # run. This is the mechanism PyramidKV already uses above, and the one
-    # SnapKV is conventionally implemented and benchmarked with — distinct from
-    # this paper's own PrunedLlamaAttention path (snapkv in METHOD_CONFIGS),
-    # which retroactively restricts attention *during* prefill at every layer.
-    # Comparing snapkv_press to its pcfg counterpart isolates mechanism
-    # (prefill-cascade vs. decode-only post-hoc eviction) from method (scoring
-    # algorithm).
-    _KVPRESS_METHODS["snapkv_press"] = _SnapKVPress(compression_ratio=0.35, window_size=128)
+    _KVPRESS_METHODS["snapkv_press"]     = _SnapKVPress(compression_ratio=0.35, window_size=128)
     _KVPRESS_METHODS["snapkv_press_f50"] = _SnapKVPress(compression_ratio=0.50, window_size=128)
-    _KVPRESS_METHODS["snapkv_press_f40"] = _SnapKVPress(compression_ratio=0.60, window_size=128)
     _KVPRESS_METHODS["snapkv_press_f35"] = _SnapKVPress(compression_ratio=0.65, window_size=128)
 
-    # SnapKV + re-rotation (diagnostic): same attention-score token selection as
-    # snapkv_press, but remaining keys are re-rotated to compact positions after
-    # eviction (identical to streaming_rerotated's position-correction step).
-    # Isolates re-rotation effect from gap geometry: if this is close to snapkv_press,
-    # geometry drives the KL gap; if much lower, re-rotation is the dominant factor.
-    _KVPRESS_METHODS["snapkv_rerotated"] = _KeyRerotationPress(
-        press=_SnapKVPress(compression_ratio=0.35, window_size=128))
-    _KVPRESS_METHODS["snapkv_rerotated_f50"] = _KeyRerotationPress(
-        press=_SnapKVPress(compression_ratio=0.50, window_size=128))
-    _KVPRESS_METHODS["snapkv_rerotated_f40"] = _KeyRerotationPress(
-        press=_SnapKVPress(compression_ratio=0.60, window_size=128))
-    _KVPRESS_METHODS["snapkv_rerotated_f35"] = _KeyRerotationPress(
-        press=_SnapKVPress(compression_ratio=0.65, window_size=128))
-
-    # Streaming (unrotated kvpress): used only to measure the KL improvement from
-    # re-rotation across all three rates (completing the three-rate table in §6.4).
-    # Not used as a recommended method or cited standalone configuration.
-    _KVPRESS_METHODS["streaming_press"]     = _StreamingLLMPress(compression_ratio=0.35, n_sink=4)
-    _KVPRESS_METHODS["streaming_press_f50"] = _StreamingLLMPress(compression_ratio=0.50, n_sink=4)
-    _KVPRESS_METHODS["streaming_press_f35"] = _StreamingLLMPress(compression_ratio=0.65, n_sink=4)
-
-    # Random eviction: same post-prefill mechanism as SnapKV but positions
-    # selected uniformly at random. Isolates intelligent selection from
-    # the enrichment benefit that post-prefill eviction provides.
+    # Random eviction: same post-prefill mechanism as SnapKV but uniformly random selection.
+    # Isolates intelligent selection from the enrichment benefit of post-prefill eviction.
     _KVPRESS_METHODS["random_eviction"]     = _RandomEvictionPress(compression_ratio=0.35)
     _KVPRESS_METHODS["random_eviction_f50"] = _RandomEvictionPress(compression_ratio=0.50)
     _KVPRESS_METHODS["random_eviction_f35"] = _RandomEvictionPress(compression_ratio=0.65)
 
-    _KVPRESS_METHODS["gaussian_bell"]     = _GaussianBellPress(compression_ratio=0.35, window_size=64)
-    _KVPRESS_METHODS["gaussian_bell_f50"] = _GaussianBellPress(compression_ratio=0.50, window_size=64)
-    _KVPRESS_METHODS["gaussian_bell_f35"] = _GaussianBellPress(compression_ratio=0.65, window_size=64)
-
-    # Streaming: only the KeyRerotationPress-wrapped version is used, since that
-    # is the one that matches the published StreamingLLM algorithm. Per kvpress's
-    # own StreamingLLMPress docstring, this wrapper is required "to fully match
-    # the implementation described in the paper" -- without it, retained keys
-    # keep their original absolute positions, the same positional-misalignment
-    # failure mode as this paper's custom "Streaming" baseline (§3.1/§6.1).
-    _KVPRESS_METHODS["streaming_rerotated"] = _KeyRerotationPress(
+    # Streaming: KeyRerotationPress-wrapped to match the published StreamingLLM algorithm.
+    # Per kvpress's StreamingLLMPress docstring, this wrapper is required "to fully match
+    # the implementation described in the paper".
+    _KVPRESS_METHODS["streaming_rerotated"]     = _KeyRerotationPress(
         press=_StreamingLLMPress(compression_ratio=0.35, n_sink=4))
     _KVPRESS_METHODS["streaming_rerotated_f50"] = _KeyRerotationPress(
         press=_StreamingLLMPress(compression_ratio=0.50, n_sink=4))
-    _KVPRESS_METHODS["streaming_rerotated_f40"] = _KeyRerotationPress(
-        press=_StreamingLLMPress(compression_ratio=0.60, n_sink=4))
     _KVPRESS_METHODS["streaming_rerotated_f35"] = _KeyRerotationPress(
         press=_StreamingLLMPress(compression_ratio=0.65, n_sink=4))
 
-    # PyramidKV + re-rotation: per-layer pyramid budget (not uniform) combined with
-    # key re-rotation.  Uses PyramidKVRerotationPress, which calls get_layer_budget()
-    # before re-rotating — unlike KeyRerotationPress(PyramidKVPress), which ignores
-    # the pyramid budget and silently degrades to SnapKV+rot.
-    _KVPRESS_METHODS["pyramidkv_rerotated"] = _PyramidKVRerotationPress(
-        compression_ratio=0.35, window_size=128, beta=20)
-    _KVPRESS_METHODS["pyramidkv_rerotated_f50"] = _PyramidKVRerotationPress(
-        compression_ratio=0.50, window_size=128, beta=20)
-    _KVPRESS_METHODS["pyramidkv_rerotated_f35"] = _PyramidKVRerotationPress(
-        compression_ratio=0.65, window_size=128, beta=20)
-
-    # RADAR pre-RoPE and post-RoPE: post-hoc eviction with max-dot scoring.
-    # Pre-RoPE (position-invariant): scores reflect semantic content similarity only.
-    # Post-RoPE (position-aware): same bias as the attention kernel, ablates the
-    # pre-RoPE choice.  Both wrapped with KeyRerotationPress for the rerotated
-    # variant; bare presses registered for the eviction-only baseline.
-    for _suffix, _cr in [("", 0.35), ("_f50", 0.50), ("_f35", 0.65)]:
-        _KVPRESS_METHODS[f"radar_pre_press{_suffix}"]      = _RadarPreRopePress(compression_ratio=_cr, window_size=128)
-        _KVPRESS_METHODS[f"radar_post_press{_suffix}"]     = _RadarPostRopePress(compression_ratio=_cr, window_size=128)
-        _KVPRESS_METHODS[f"radar_pre_rerotated{_suffix}"]  = _KeyRerotationPress(
-            press=_RadarPreRopePress(compression_ratio=_cr, window_size=128))
-        _KVPRESS_METHODS[f"radar_post_rerotated{_suffix}"] = _KeyRerotationPress(
-            press=_RadarPostRopePress(compression_ratio=_cr, window_size=128))
-
     for _cm in _KVPRESS_METHODS:
         METHOD_CONFIGS[_cm] = None
-
-
-def load_salience_table(path: str) -> dict:
-    """Load calibration table from disk; cache in module-level variable."""
-    global _salience_cache
-    if _salience_cache is None:
-        _salience_cache = torch.load(path, map_location="cpu", weights_only=True)
-        print(f"Salience table loaded: {path}  "
-              f"(vocab={_salience_cache['vocab_size']}, "
-              f"seqs={_salience_cache.get('total_seqs','?')})", flush=True)
-    return _salience_cache
-
-
-def salience_select_ids(
-    full_ids: torch.Tensor,         # (1, T)
-    table: dict,
-    stat: str          = "mean",    # "mean" | "max" | "median"
-    fraction: float    = 0.65,
-    unseen_policy: str = "keep",    # "keep" | "global"
-    always_keep_first: int = 16,
-    always_keep_last:  int = 16,
-) -> torch.Tensor:
-    """Select the top-fraction tokens by pre-computed salience score.
-
-    No model forward pass.  Runs in microseconds — pure tensor indexing.
-
-    unseen_policy="keep"  : tokens absent from calibration corpus get score=+inf
-                            (always retained — they're rare and may be critical).
-    unseen_policy="global": unseen tokens get the global mean score of seen tokens.
-    """
-    token_ids = full_ids[0]                       # (T,)
-    T         = token_ids.shape[0]
-    budget    = max(1, int(T * fraction))
-
-    scores_table: torch.Tensor = table[stat]      # (vocab_size,)
-    raw_scores = scores_table[token_ids]           # (T,) — lookup per position
-
-    unseen_mask = raw_scores < 0                   # sentinel = -1.0
-    if unseen_mask.any():
-        if unseen_policy == "keep":
-            raw_scores = raw_scores.clone()
-            raw_scores[unseen_mask] = float("inf")
-        else:
-            raw_scores = raw_scores.clone()
-            raw_scores[unseen_mask] = table[f"global_{stat}"]
-
-    # always_keep_first / always_keep_last logic (mirrors scored_select_ids)
-    head_end   = min(always_keep_first, T)
-    tail_start = max(head_end, T - always_keep_last)
-    always_set = set(range(head_end)) | set(range(tail_start, T))
-
-    mid_start     = head_end
-    mid_end       = tail_start
-    mid_n         = max(0, mid_end - mid_start)
-    middle_budget = max(0, budget - len(always_set))
-
-    if middle_budget > 0 and mid_n > 0:
-        mid_scores = raw_scores[mid_start:mid_end]
-        topk       = min(middle_budget, mid_n)
-        _, top_idx = mid_scores.topk(topk)
-        keep_set   = always_set | {mid_start + i for i in top_idx.tolist()}
-    else:
-        keep_set = always_set
-
-    retained = torch.tensor(sorted(keep_set), dtype=torch.long)
-    return full_ids[:, retained]
 
 
 def make_comp_ids(
@@ -785,40 +428,19 @@ def make_comp_ids(
     max_seq_comp: int,
     model=None,
     device: str = "cuda",
-    salience_table: Optional[dict] = None,
 ) -> torch.Tensor:
     """Return the compressed prompt token ids for a given method."""
     if method == "naive_65pct":
         comp_ids = naive_truncate(full_ids, head_frac=0.10)
-    elif method.startswith("naive_") and method.endswith("pct") and method != "naive_tail":
+    elif method.startswith("naive_") and method.endswith("pct"):
         frac = int(method[6:-3]) / 100.0
         comp_ids = naive_truncate(full_ids, fraction=frac, head_frac=0.10)
-    elif method == "naive_tail":
-        comp_ids = naive_truncate(full_ids, head_frac=0.0)
-    elif method == "streaming_select":
-        comp_ids = streaming_truncate(full_ids, fraction=0.65, sink=4)
-    elif method.startswith("streaming_select_f"):
-        frac = int(method.rsplit("_f", 1)[1]) / 100.0
-        comp_ids = streaming_truncate(full_ids, fraction=frac, sink=4)
-    elif method == "chunk_sent":
-        q_ids = (tokenizer.encode(question_text, add_special_tokens=False, return_tensors="pt")
-                 if question_text else None)
-        comp_ids = sent_truncate(full_ids, q_ids, tokenizer=tokenizer)
-    elif method in CHUNK_CONFIGS:
-        q_ids = (tokenizer.encode(question_text, add_special_tokens=False, return_tensors="pt")
-                 if question_text else None)
-        comp_ids = chunk_truncate(full_ids, q_ids, tokenizer=tokenizer, **CHUNK_CONFIGS[method])
     elif method in _SELECT_METHODS and model is not None:
         score_mode, frac, n_layers, pyr_weighted = _SELECT_METHODS[method]
         ids = scored_select_ids(model, full_ids, device, score_mode=score_mode,
                                 fraction=frac, n_score_layers=n_layers,
                                 pyramid_weighted=pyr_weighted)
         comp_ids = ids if ids is not None else naive_truncate(full_ids, fraction=frac, head_frac=0.10)
-    elif method in _SALIENCE_METHODS and salience_table is not None:
-        stat, frac, unseen_policy = _SALIENCE_METHODS[method]
-        comp_ids = salience_select_ids(full_ids, salience_table,
-                                       stat=stat, fraction=frac,
-                                       unseen_policy=unseen_policy)
     elif method in _KVPRESS_METHODS:
         # KV compression is handled by the kvpress hook during the forward pass.
         # Return the full context (caller passes max_seq_full as max_seq_comp for these methods).

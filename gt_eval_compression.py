@@ -62,11 +62,8 @@ from kl_faith_eval import (
     TASK_MAX_SEQ_COMP,
     TASK_MAX_SEQ_FULL,
     METHOD_CONFIGS,
-    CHUNK_CONFIGS,
-    patch_model,
-    unpatch_model,
 )
-from kl_faith_eval_ystar import make_comp_ids, _KVPRESS_METHODS, _SELECT_METHODS, CHUNK_CONFIGS
+from kl_faith_eval_ystar import make_comp_ids, _KVPRESS_METHODS, _SELECT_METHODS
 
 
 # ---------------------------------------------------------------------------
@@ -90,42 +87,20 @@ RATIO_BATCHES = [
     {
         "label": "65pct",
         "methods": [
-            "chunk_word160_t25",
-            "chunk_word128_t20",
-            "snapkv_select",
+            "naive_65pct",
+            "snapkv_select",   # recompute-over-gaps diagnostic (§6.2 / tab:t1)
         ],
     },
     {
         "label": "50pct",
         "methods": [
             "naive_50pct",
-            "chunk_word160_t25_f50",
-            "chunk_word128_t20_f50",
-            "snapkv_select_f50",
-            "snapkv_50pct",
-            "radar_50pct",
-        ],
-    },
-    {
-        "label": "40pct",
-        "methods": [
-            "naive_40pct",
-            "chunk_word160_t25_f40",
-            "chunk_word128_t20_f40",
-            "snapkv_select_f40",
-            "snapkv_40pct",
-            "radar_40pct",
         ],
     },
     {
         "label": "35pct",
         "methods": [
             "naive_35pct",
-            "chunk_word160_t25_f35",
-            "chunk_word128_t20_f35",
-            "snapkv_select_f35",
-            "snapkv_35pct",
-            "radar_35pct",
         ],
     },
 ]
@@ -479,7 +454,6 @@ def run_one(
     if method == "full":
         return generate_from_ids(model, tokenizer, full_ids, max_new_tokens, max_seq_full, device)
     press = _KVPRESS_METHODS.get(method)
-    pcfg  = METHOD_CONFIGS.get(method)
 
     if press is not None:
         from kvpress import KeyRerotationPress as _KRP
@@ -487,28 +461,15 @@ def run_one(
         if isinstance(press, (_KRP, _PKVR)):
             return generate_rerotated(model, tokenizer, full_ids, max_new_tokens,
                                       max_seq_full, device, press=press)
-        if method.endswith("_clean_first"):
-            return generate_clean_first(model, tokenizer, full_ids, max_new_tokens,
-                                        max_seq_full, device, press=press)
-        # Methods ending in "_short" cap input at max_seq_comp to match naive's
-        # effective input length, isolating compression quality from prefill length.
-        use_max = max_seq_comp if method.endswith("_short") else max_seq_full
-        return generate_from_ids(model, tokenizer, full_ids, max_new_tokens, use_max, device,
+        return generate_from_ids(model, tokenizer, full_ids, max_new_tokens, max_seq_full, device,
                                   press=press)
-    elif pcfg is None:
-        # Prompt construction — make_comp_ids handles naive, chunk, *_select
+    else:
+        # Prompt construction — make_comp_ids handles naive and *_select
         comp_ids = make_comp_ids(
             full_ids, method, tokenizer, question_text,
             max_seq_comp, model=model, device=device,
         )
         return generate_from_ids(model, tokenizer, comp_ids, max_new_tokens, max_seq_full, device)
-    else:
-        # KV pruning — patch model, generate on the (possibly capped) full prompt
-        originals = patch_model(model, pcfg, device)
-        try:
-            return generate_from_ids(model, tokenizer, full_ids, max_new_tokens, max_seq_full, device)
-        finally:
-            unpatch_model(model, originals)
 
 
 # ---------------------------------------------------------------------------
@@ -725,7 +686,7 @@ def main():
 
         if args.methods:
             override = [m.strip() for m in args.methods.split(",")
-                        if m.strip() in METHOD_CONFIGS or m.strip() in _KVPRESS_METHODS or m.strip() in _SELECT_METHODS or m.strip() in CHUNK_CONFIGS]
+                        if m.strip() in METHOD_CONFIGS or m.strip() in _KVPRESS_METHODS or m.strip() in _SELECT_METHODS]
             batches = [{"label": "65pct", "methods": override}]
         else:
             batches = RATIO_BATCHES

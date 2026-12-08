@@ -1,44 +1,25 @@
 """
 longbench_eval.py
 -----------------
-Evaluates baseline, naive-truncation, and KV-pruned Llama models on LongBench.
+Scoring functions for LongBench evaluation tasks.
 
-Resumable: predictions are checkpointed to a JSON file after every example.
-On restart, already-completed examples are skipped automatically.
-
-Strategy (memory-safe for 32 GB V100):
-  Pass 1 — load base Llama (fp16, ~16 GB), run "full" and "naive" for all tasks.
-  Pass 2 — load pruned model (~16 GB), run "pruned" for all tasks.
-  Score  — compute metrics and print table.
-
-Usage:
-    python longbench_eval.py \\
-        --model meta-llama/Llama-3-8B-Instruct \\
-        --budget 4096 \\
-        --tasks narrativeqa,hotpotqa,gov_report \\
-        --max_examples 200 \\
-        --output lb_results/
-
-    # Interrupt with Ctrl-C at any time; re-run the same command to resume.
+Provides qa_f1_score, rouge_l_score, and related helpers used by
+gt_eval_compression.py and kl_faith_eval_ystar.py.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import re
 import string
-import sys
 from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import torch
 from rouge_score import rouge_scorer
-from transformers import AutoModelForCausalLM, AutoTokenizer, LlamaForCausalLM
-
-from llama_pruned import PrunedLlamaConfig, build_pruned_model
+from transformers import AutoTokenizer, LlamaForCausalLM
 
 
 # ---------------------------------------------------------------------------
@@ -409,63 +390,6 @@ def load_task(task: str, data_dir: Path) -> List[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def run_pass(
-    pass_name: str,
-    methods: List[str],
-    tasks: List[str],
-    model: LlamaForCausalLM,
-    tokenizer: AutoTokenizer,
-    ckpt: dict,
-    ckpt_path: Path,
-    budget: int,
-    max_examples: Optional[int],
-    max_seq_len: int,
-    device: str,
-    data_dir: Path,
-    naive_fraction: float = 0.0,
-):
-    """Run inference for the given methods/tasks using the already-loaded model."""
-    for task in tasks:
-        print(f"\n[{pass_name}] Task: {task}", flush=True)
-        dataset = load_task(task, data_dir)
-        max_new_tokens = DATASET2MAXLEN[task]
-
-        n = min(len(dataset), max_examples) if max_examples else len(dataset)
-        done = 0
-
-        for idx in range(n):
-            keys_needed = [ckpt_key(task, idx, m) for m in methods]
-            if all(k in ckpt for k in keys_needed):
-                done += 1
-                continue
-
-            example = dataset[idx]
-            prompt  = build_prompt(task, example)
-
-            for method in methods:
-                key = ckpt_key(task, idx, method)
-                if key in ckpt:
-                    continue
-
-                if method == "naive":
-                    p = truncate_to_budget(tokenizer, prompt, budget, max_new_tokens)
-                elif method == "naive_65pct":
-                    p = truncate_by_fraction(tokenizer, prompt, naive_fraction, max_new_tokens)
-                else:
-                    p = prompt
-
-                try:
-                    pred = generate(model, tokenizer, p, max_new_tokens, max_seq_len, device)
-                except Exception as e:
-                    print(f"  WARNING: {task}[{idx}] {method} failed: {e}", flush=True)
-                    pred = ""
-
-                ckpt[key] = {"prediction": pred, "answers": example["answers"]}
-                save_checkpoint(ckpt, ckpt_path)
-
-            done += 1
-            if done % 20 == 0 or done == n:
-                print(f"  {done}/{n} examples done", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -625,178 +549,3 @@ def score_faithfulness(
     return results
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-def parse_args():
-    p = argparse.ArgumentParser(description="LongBench evaluation with KV pruning")
-    p.add_argument("--model",        default="meta-llama/Llama-3-8B-Instruct")
-    p.add_argument("--budget",       type=int, default=4096,
-                   help="KV token budget for naive truncation (and pruned model when budget_fraction=0)")
-    p.add_argument("--naive_fraction", type=float, default=0.65,
-                   help="If > 0, also run naive_65pct: truncate each prompt to this fraction of its actual length")
-    p.add_argument("--budget_fraction", type=float, default=0.0,
-                   help="If > 0, pruned model keeps this fraction of tokens per sequence (overrides --budget for pruning)")
-    p.add_argument("--tasks",        default=",".join(ENGLISH_TASKS),
-                   help="Comma-separated list of tasks (default: all English tasks)")
-    p.add_argument("--max_examples", type=int, default=None,
-                   help="Cap examples per task (useful for quick smoke tests)")
-    p.add_argument("--max_seq_len",  type=int, default=7168,
-                   help="Hard context-window cap; leave headroom for activations (default 7168)")
-    p.add_argument("--output",       default="lb_results",
-                   help="Output directory for checkpoint and final results")
-    p.add_argument("--device",       default="cuda")
-    # PrunedLlamaConfig knobs
-    p.add_argument("--score_mode",   default="additive",
-                   choices=["kq_vn_decay", "kq_only", "kq_post_rope", "snapkv",
-                            "vn_only", "vn_decay", "additive", "streaming"])
-    p.add_argument("--score_alpha",  type=float, default=0.65)
-    p.add_argument("--sink_size",    type=int, default=4,
-                   help="Attention sink tokens kept in streaming mode")
-    p.add_argument("--method_label", default="pruned",
-                   help="Checkpoint key used for Pass 2 predictions (default: 'pruned'). "
-                        "Set to e.g. 'streaming' to add a new column without overwriting existing results.")
-    p.add_argument("--decay_fn",     default="linear",
-                   choices=["linear", "exponential"])
-    p.add_argument("--min_decay",    type=float, default=0.7)
-    p.add_argument("--always_keep_first", type=int, default=16)
-    p.add_argument("--always_keep_last",  type=int, default=16)
-    p.add_argument("--q_buffer_size",     type=int, default=64)
-    p.add_argument("--data_dir",     default="lb_data_raw/data",
-                   help="Directory containing LongBench JSONL files")
-    p.add_argument("--score_only",   action="store_true",
-                   help="Skip inference, just re-score whatever is in the checkpoint")
-    p.add_argument("--faithfulness", action="store_true",
-                   help="Also compute faithfulness scores (similarity to full-context output)")
-    return p.parse_args()
-
-
-def main():
-    args = parse_args()
-    tasks    = [t.strip() for t in args.tasks.split(",") if t.strip() in ENGLISH_TASKS]
-    out_dir  = Path(args.output)
-    data_dir = Path(args.data_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_path = out_dir / "checkpoint.json"
-
-    print(f"Tasks     : {tasks}")
-    print(f"Budget    : {args.budget}")
-    print(f"Max seq   : {args.max_seq_len}")
-    print(f"Data dir  : {data_dir}")
-    print(f"Checkpoint: {ckpt_path}")
-
-    ckpt = load_checkpoint(ckpt_path)
-
-    if not args.score_only:
-        # ------------------------------------------------------------------
-        # Pass 1: base model — "full", "naive", and optionally "naive_65pct"
-        # ------------------------------------------------------------------
-        pass1_methods = ["full", "naive"]
-        if args.naive_fraction > 0:
-            pass1_methods.append("naive_65pct")
-        print(f"\n=== Pass 1: base model ({', '.join(pass1_methods)}) ===")
-        if args.naive_fraction > 0:
-            print(f"naive_65pct keeps {100*args.naive_fraction:.0f}% of each prompt's actual token count")
-        print(f"Loading {args.model} ...")
-        tokenizer = AutoTokenizer.from_pretrained(args.model)
-        base_model = AutoModelForCausalLM.from_pretrained(
-            args.model,
-            torch_dtype=torch.float16,
-            device_map=args.device,
-        )
-        base_model.eval()
-
-        try:
-            run_pass(
-                pass_name="Pass1",
-                methods=pass1_methods,
-                tasks=tasks,
-                model=base_model,
-                tokenizer=tokenizer,
-                ckpt=ckpt,
-                ckpt_path=ckpt_path,
-                budget=args.budget,
-                max_examples=args.max_examples,
-                max_seq_len=args.max_seq_len,
-                device=args.device,
-                data_dir=data_dir,
-                naive_fraction=args.naive_fraction,
-            )
-        except KeyboardInterrupt:
-            print("\nInterrupted — progress saved. Re-run to continue.")
-            sys.exit(0)
-
-        del base_model
-        torch.cuda.empty_cache()
-
-        # ------------------------------------------------------------------
-        # Pass 2: pruned model
-        # ------------------------------------------------------------------
-        print("\n=== Pass 2: pruned model ===")
-        pcfg = PrunedLlamaConfig(
-            total_budget=args.budget,
-            budget_fraction=args.budget_fraction,
-            q_buffer_size=args.q_buffer_size,
-            decay_fn=args.decay_fn,
-            min_decay=args.min_decay,
-            always_keep_last=args.always_keep_last,
-            always_keep_first=args.always_keep_first,
-            score_mode=args.score_mode,
-            score_alpha=args.score_alpha,
-            sink_size=args.sink_size,
-        )
-        pruned_model, tokenizer = build_pruned_model(
-            args.model, pcfg, device=args.device, dtype=torch.float16,
-        )
-
-        try:
-            run_pass(
-                pass_name="Pass2",
-                methods=[args.method_label],
-                tasks=tasks,
-                model=pruned_model,
-                tokenizer=tokenizer,
-                ckpt=ckpt,
-                ckpt_path=ckpt_path,
-                budget=args.budget,
-                max_examples=args.max_examples,
-                max_seq_len=args.max_seq_len,
-                device=args.device,
-                data_dir=data_dir,
-            )
-        except KeyboardInterrupt:
-            print("\nInterrupted — progress saved. Re-run to continue.")
-            sys.exit(0)
-
-        del pruned_model
-        torch.cuda.empty_cache()
-
-    # ------------------------------------------------------------------
-    # Score and report
-    # ------------------------------------------------------------------
-    print("\n=== Ground-truth scoring ===")
-    results = score_results(tasks, ckpt, args.max_examples)
-    print_table(results)
-
-    results_path = out_dir / "results.json"
-    with open(results_path, "w") as f:
-        json.dump(results, f, indent=2)
-    print(f"\nGround-truth results saved to {results_path}")
-
-    if args.faithfulness:
-        print("\n=== Faithfulness scoring (vs full-context output) ===")
-        print("Score = similarity of each method's output to the full-context model's output.")
-        print("100 = identical to full context.  † = full-context ground-truth accuracy < "
-              f"{LOW_SIGNAL_THRESHOLD}% (model unreliable on this task).\n")
-        faith = score_faithfulness(tasks, ckpt, args.max_examples, results)
-        print_table(faith, flag_col="full_gt")
-
-        faith_path = out_dir / "faithfulness_results.json"
-        with open(faith_path, "w") as f:
-            json.dump(faith, f, indent=2)
-        print(f"\nFaithfulness results saved to {faith_path}")
-
-
-if __name__ == "__main__":
-    main()
